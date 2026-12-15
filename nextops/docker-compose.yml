@@ -1,0 +1,67 @@
+name: nextops
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-nextops}
+      POSTGRES_USER: ${POSTGRES_USER:-nextops}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./nextops-database:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-nextops} -d ${POSTGRES_DB:-nextops}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  query-service:
+    image: ${NEXTOPS_IMAGE_REPOSITORY:-ghcr.io/vivekparate89-cmyk}/nextops-query-service:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health')\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  ingestion-service:
+    image: ${NEXTOPS_IMAGE_REPOSITORY:-ghcr.io/vivekparate89-cmyk}/nextops-ingestion-service:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8001:8000"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health')\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  dashboard:
+    image: ${NEXTOPS_IMAGE_REPOSITORY:-ghcr.io/vivekparate89-cmyk}/nextops-dashboard:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    depends_on:
+      query-service:
+        condition: service_healthy
+    ports:
+      - "80:80"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost/"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  postgres-data:

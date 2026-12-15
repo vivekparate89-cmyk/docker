@@ -1,0 +1,124 @@
+name: NextOps Docker CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  dashboard-test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: nextops/nextops-dashboard
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: nextops/nextops-dashboard/package-lock.json
+      - run: npm ci
+      - run: npm run build
+
+  build-and-push:
+    needs: dashboard-test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: dashboard
+            context: nextops/nextops-dashboard
+            build_args: VITE_API_BASE_URL=/
+          - name: query-service
+            context: nextops/nextops-query-service
+            build_args: VITE_API_BASE_URL=
+          - name: ingestion-service
+            context: nextops/nextops-ingestion-service
+            build_args: VITE_API_BASE_URL=
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          push: true
+          build-args: ${{ matrix.build_args }}
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/nextops-${{ matrix.name }}:${{ github.sha }}
+            ghcr.io/${{ github.repository_owner }}/nextops-${{ matrix.name }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    needs: build-and-push
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create deployment directory
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          port: ${{ secrets.DEPLOY_PORT }}
+          script: |
+            sudo mkdir -p /opt/nextops
+            sudo chown "$(id -un)":"$(id -gn)" /opt/nextops
+      - name: Copy Docker Compose file
+        uses: appleboy/scp-action@v1
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          port: ${{ secrets.DEPLOY_PORT }}
+          source: nextops/docker-compose.yml,nextops/nextops-database
+          target: /opt/nextops
+      - name: Pull and start NextOps
+        uses: appleboy/ssh-action@v1
+        env:
+          DEPLOY_IMAGE_REPOSITORY: ghcr.io/${{ github.repository_owner }}
+          IMAGE_TAG: ${{ github.sha }}
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          POSTGRES_USER: ${{ vars.POSTGRES_USER || 'nextops' }}
+          POSTGRES_DB: ${{ vars.POSTGRES_DB || 'nextops' }}
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          port: ${{ secrets.DEPLOY_PORT }}
+          envs: DEPLOY_IMAGE_REPOSITORY,IMAGE_TAG,GHCR_USERNAME,GHCR_TOKEN,POSTGRES_USER,POSTGRES_DB,POSTGRES_PASSWORD,DATABASE_URL
+          script: |
+            set -eu
+            cd /opt/nextops
+            umask 077
+            printf 'NEXTOPS_IMAGE_REPOSITORY=%s\n' "$DEPLOY_IMAGE_REPOSITORY" > .env
+            printf 'IMAGE_TAG=%s\n' "$IMAGE_TAG" >> .env
+            printf 'POSTGRES_USER=%s\n' "$POSTGRES_USER" >> .env
+            printf 'POSTGRES_DB=%s\n' "$POSTGRES_DB" >> .env
+            printf 'POSTGRES_PASSWORD=%s\n' "$POSTGRES_PASSWORD" >> .env
+            printf 'DATABASE_URL=%s\n' "$DATABASE_URL" >> .env
+            echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USERNAME" --password-stdin
+            docker compose --env-file .env pull
+            docker compose --env-file .env up -d --wait --wait-timeout 120
+            docker compose --env-file .env ps
+            docker logout ghcr.io
